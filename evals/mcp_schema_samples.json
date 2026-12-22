@@ -1,0 +1,429 @@
+{
+ "everything_echo": {
+  "server": "everything",
+  "description": "[everything] Echoes back the input string",
+  "params": {
+   "message": {
+    "type": "string",
+    "description": "Message to echo"
+   }
+  },
+  "required": [
+   "message"
+  ]
+ },
+ "everything_get_annotated_message": {
+  "server": "everything",
+  "description": "[everything] Demonstrates how annotations can be used to provide metadata about content.",
+  "params": {
+   "messageType": {
+    "type": "string",
+    "enum": [
+     "error",
+     "success",
+     "debug"
+    ],
+    "description": "Type of message to demonstrate different annotation patterns"
+   },
+   "includeImage": {
+    "description": "Whether to include an example image",
+    "type": "boolean"
+   }
+  },
+  "required": [
+   "messageType"
+  ]
+ },
+ "everything_get_env": {
+  "server": "everything",
+  "description": "[everything] Returns all environment variables, helpful for debugging MCP server configuration",
+  "params": {},
+  "required": []
+ },
+ "everything_get_resource_links": {
+  "server": "everything",
+  "description": "[everything] Returns up to ten resource links that reference different types of resources",
+  "params": {
+   "count": {
+    "description": "Number of resource links to return (1-10)",
+    "type": "number",
+    "minimum": 1,
+    "maximum": 10
+   }
+  },
+  "required": []
+ },
+ "everything_get_resource_reference": {
+  "server": "everything",
+  "description": "[everything] Returns a resource reference that can be used by MCP clients",
+  "params": {
+   "resourceType": {
+    "type": "string",
+    "enum": [
+     "Text",
+     "Blob"
+    ]
+   },
+   "resourceId": {
+    "description": "ID of the text resource to fetch",
+    "type": "number"
+   }
+  },
+  "required": []
+ },
+ "everything_get_structured_content": {
+  "server": "everything",
+  "description": "[everything] Returns structured content along with an output schema for client data validation",
+  "params": {
+   "location": {
+    "type": "string",
+    "enum": [
+     "New York",
+     "Chicago",
+     "Los Angeles"
+    ],
+    "description": "Choose city"
+   }
+  },
+  "required": [
+   "location"
+  ]
+ },
+ "everything_get_sum": {
+  "server": "everything",
+  "description": "[everything] Returns the sum of two numbers",
+  "params": {
+   "a": {
+    "type": "number",
+    "description": "First number"
+   },
+   "b": {
+    "type": "number",
+    "description": "Second number"
+   }
+  },
+  "required": [
+   "a",
+   "b"
+  ]
+ },
+ "everything_get_tiny_image": {
+  "server": "everything",
+  "description": "[everything] Returns a tiny MCP logo image.",
+  "params": {},
+  "required": []
+ },
+ "everything_gzip_file_as_resource": {
+  "server": "everything",
+  "description": "[everything] Compresses a single file using gzip compression. Depending upon the selected output type, returns either the compressed data as a gzipped resource or a resource link, allowing it to be downloaded in a subsequent request during the current session.",
+  "params": {
+   "name": {
+    "type": "string",
+    "description": "Name of the output file"
+   },
+   "data": {
+    "type": "string",
+    "description": "URL or data URI of the file content to compress"
+   },
+   "outputType": {
+    "description": "How the resulting gzipped file should be returned. 'resourceLink' returns a link to a resource that can be read later, 'resource' returns a full resource object.",
+    "type": "string",
+    "enum": [
+     "resourceLink",
+     "resource"
+    ]
+   }
+  },
+  "required": []
+ },
+ "everything_toggle_simulated_logging": {
+  "server": "everything",
+  "description": "[everything] Toggles simulated, random-leveled logging on or off.",
+  "params": {},
+  "required": []
+ },
+ "everything_toggle_subscriber_updates": {
+  "server": "everything",
+  "description": "[everything] Toggles simulated resource subscription updates on or off.",
+  "params": {},
+  "required": []
+ },
+ "everything_trigger_long_running_operation": {
+  "server": "everything",
+  "description": "[everything] Demonstrates a long running operation with progress updates.",
+  "params": {
+   "duration": {
+    "description": "Duration of the operation in seconds",
+    "type": "number"
+   },
+   "steps": {
+    "description": "Number of steps in the operation",
+    "type": "number"
+   }
+  },
+  "required": []
+ },
+ "everything_get_roots_list": {
+  "server": "everything",
+  "description": "[everything] Lists the current MCP roots provided by the client. Demonstrates the roots protocol capability even though this server doesn't access files.",
+  "params": {},
+  "required": []
+ },
+ "everything_simulate_research_query": {
+  "server": "everything",
+  "description": "[everything] Simulates a deep research operation that gathers, analyzes, and synthesizes information. Demonstrates MCP task-based operations with progress through multiple stages. If 'ambiguous' is true and client supports elicitation, sends an elicitation request for clarification.",
+  "params": {
+   "topic": {
+    "type": "string",
+    "description": "The research topic to investigate"
+   },
+   "ambiguous": {
+    "description": "Simulate an ambiguous query that requires clarification (triggers input_required status)",
+    "type": "boolean"
+   }
+  },
+  "required": [
+   "topic"
+  ]
+ },
+ "fs_read_file": {
+  "server": "fs",
+  "description": "[fs] Read the complete contents of a file as text. DEPRECATED: Use read_text_file instead.",
+  "params": {
+   "path": {
+    "type": "string"
+   },
+   "tail": {
+    "description": "If provided, returns only the last N lines of the file",
+    "type": "number"
+   },
+   "head": {
+    "description": "If provided, returns only the first N lines of the file",
+    "type": "number"
+   }
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "fs_read_text_file": {
+  "server": "fs",
+  "description": "[fs] Read the complete contents of a file from the file system as text. Handles various text encodings and provides detailed error messages if the file cannot be read. Use this tool when you need to examine the contents of a single file. Use the 'head' parameter to read only the first N lines of a fil\u2026",
+  "params": {
+   "path": {
+    "type": "string"
+   },
+   "tail": {
+    "description": "If provided, returns only the last N lines of the file",
+    "type": "number"
+   },
+   "head": {
+    "description": "If provided, returns only the first N lines of the file",
+    "type": "number"
+   }
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "fs_read_media_file": {
+  "server": "fs",
+  "description": "[fs] Read a file and return it as a base64-encoded content block with its MIME type. Image and audio files are returned as image/audio content; any other file type is returned as an embedded resource. Only works within allowed directories.",
+  "params": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "fs_read_multiple_files": {
+  "server": "fs",
+  "description": "[fs] Read the contents of multiple files simultaneously. This is more efficient than reading files one by one when you need to analyze or compare multiple files. Each file's content is returned with its path as a reference. Failed reads for individual files won't stop the entire operation. Only works \u2026",
+  "params": {
+   "paths": {
+    "minItems": 1,
+    "type": "array",
+    "items": {
+     "type": "string"
+    },
+    "description": "Array of file paths to read. Each path must be a string pointing to a valid file within allowed directories."
+   }
+  },
+  "required": [
+   "paths"
+  ]
+ },
+ "fs_write_file": {
+  "server": "fs",
+  "description": "[fs] Create a new file or completely overwrite an existing file with new content. Use with caution as it will overwrite existing files without warning. Handles text content with proper encoding. Only works within allowed directories.",
+  "params": {
+   "path": {
+    "type": "string"
+   },
+   "content": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "path",
+   "content"
+  ]
+ },
+ "fs_edit_file": {
+  "server": "fs",
+  "description": "[fs] Make line-based edits to a text file. Each edit replaces exact line sequences with new content. Returns a git-style diff showing the changes made. Only works within allowed directories.",
+  "params": {
+   "path": {
+    "type": "string"
+   },
+   "edits": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "oldText": {
+       "type": "string",
+       "description": "Text to search for - must match exactly"
+      },
+      "newText": {
+       "type": "string",
+       "description": "Text to replace with"
+      }
+     },
+     "required": [
+      "oldText",
+      "newText"
+     ]
+    }
+   },
+   "dryRun": {
+    "description": "Preview changes using git-style diff format",
+    "type": "boolean"
+   }
+  },
+  "required": [
+   "path",
+   "edits"
+  ]
+ },
+ "fs_create_directory": {
+  "server": "fs",
+  "description": "[fs] Create a new directory or ensure a directory exists. Can create multiple nested directories in one operation. If the directory already exists, this operation will succeed silently. Perfect for setting up directory structures for projects or ensuring required paths exist. Only works within allowed\u2026",
+  "params": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "fs_list_directory": {
+  "server": "fs",
+  "description": "[fs] Get a detailed listing of all files and directories in a specified path. Results clearly distinguish between files and directories with [FILE] and [DIR] prefixes. This tool is essential for understanding directory structure and finding specific files within a directory. Only works within allowed \u2026",
+  "params": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "fs_list_directory_with_sizes": {
+  "server": "fs",
+  "description": "[fs] Get a detailed listing of all files and directories in a specified path, including sizes. Results clearly distinguish between files and directories with [FILE] and [DIR] prefixes. This tool is useful for understanding directory structure and finding specific files within a directory. Only works w\u2026",
+  "params": {
+   "path": {
+    "type": "string"
+   },
+   "sortBy": {
+    "description": "Sort entries by name or size",
+    "type": "string",
+    "enum": [
+     "name",
+     "size"
+    ]
+   }
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "fs_directory_tree": {
+  "server": "fs",
+  "description": "[fs] Get a recursive tree view of files and directories as a JSON structure. Each entry includes 'name', 'type' (file/directory), and 'children' for directories. Files have no children array, while directories always have a children array (which may be empty). The output is formatted with 2-space inde\u2026",
+  "params": {
+   "path": {
+    "type": "string"
+   },
+   "excludePatterns": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    }
+   }
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "fs_move_file": {
+  "server": "fs",
+  "description": "[fs] Move or rename files and directories. Can move files between directories and rename them in a single operation. If the destination exists, the operation will fail. Works across different directories and can be used for simple renaming within the same directory. Both source and destination must be\u2026",
+  "params": {
+   "source": {
+    "type": "string"
+   },
+   "destination": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "source",
+   "destination"
+  ]
+ },
+ "fs_search_files": {
+  "server": "fs",
+  "description": "[fs] Recursively search for files and directories matching a pattern. The patterns should be glob-style patterns that match paths relative to the working directory. Use pattern like '*.ext' to match files in current directory, and '**/*.ext' to match files in all subdirectories. Returns full paths to \u2026",
+  "params": {
+   "path": {
+    "type": "string"
+   },
+   "pattern": {
+    "type": "string"
+   },
+   "excludePatterns": {
+    "type": "array",
+    "items": {
+     "type": "string"
+    }
+   }
+  },
+  "required": [
+   "path",
+   "pattern"
+  ]
+ },
+ "fs_get_file_info": {
+  "server": "fs",
+  "description": "[fs] Retrieve detailed metadata about a file or directory. Returns comprehensive information including size, creation time, last modified time, permissions, and type. This tool is perfect for understanding file characteristics without reading the actual content. Only works within allowed directories.",
+  "params": {
+   "path": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "path"
+  ]
+ },
+ "fs_list_allowed_directories": {
+  "server": "fs",
+  "description": "[fs] Returns the list of directories that this server is allowed to access. Subdirectories within these allowed directories are also accessible. Use this to understand which directories and their nested paths are available before trying to access files.",
+  "params": {},
+  "required": []
+ }
+}

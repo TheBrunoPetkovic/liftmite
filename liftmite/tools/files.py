@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from .base import READ_ONLY, WRITES, ToolResult, Workspace, tool
+from .base import READ_ONLY, RESULT_CHARS, WRITES, ToolResult, Workspace, tool
+from .edit import digest, load, preview, replace_content
 
 MAX_ENTRIES = 200
 MAX_LINES = 200
@@ -95,7 +96,10 @@ def read_file(ws: Workspace, path: str, start_line: int = 1) -> ToolResult:
     if start > 1 or end < total:
         header += f" Showing lines {start}-{end}."
     footer = f"\n[... {total - end} more lines; read again with start_line={end + 1}]" if end < total else ""
-    return ToolResult(True, header + "\n" + "\n".join(numbered) + footer, f"{total} line{'s' if total != 1 else ''}")
+    output = header + "\n" + "\n".join(numbered) + footer
+    if start == 1 and end == total and len(output) <= RESULT_CHARS and all(len(l) <= MAX_LINE_CHARS for l in lines):
+        ws.showed_whole(file, digest(file.read_bytes()))
+    return ToolResult(True, output, f"{total} line{'s' if total != 1 else ''}")
 
 
 def _describe_write(ws: Workspace, path: str, content: str) -> str:
@@ -106,25 +110,54 @@ def _describe_write(ws: Workspace, path: str, content: str) -> str:
     lines = len(content.splitlines())
     if file.exists():
         try:
-            old = len(_read_text(file).splitlines())
+            old, _ = load(file)
         except (OSError, ValueError):
-            old = "?"
-        return f"Replaces {ws.relative(file)} ({old} lines) with {lines} new lines. The old content is lost."
+            return f"Replaces {ws.relative(file)} with {lines} new lines."
+        return (f"Replaces {ws.relative(file)} ({len(old.splitlines())} lines) with {lines} new lines. "
+                f"/undo takes it back.\n{preview(old, content)}")
     return f"Creates a new file {ws.relative(file)} with {lines} lines."
 
 
-@tool(risk=WRITES, group="files", describe_risk=_describe_write)
+def _may_replace(ws: Workspace, file) -> bool:
+    """An existing file may be replaced only while the model sees all of it; otherwise text gets lost."""
+    try:
+        data = file.read_bytes()
+    except OSError:
+        return False
+    return not data.strip() or ws.whole.get(file) == digest(data)
+
+
+def _write_risk(ws: Workspace, path: str, content: str) -> str:
+    file = ws.resolve(path)
+    return READ_ONLY if file.is_file() and not _may_replace(ws, file) else WRITES  # refused: nothing to ask
+
+
+@tool(risk=WRITES, group="files", describe_risk=_describe_write, risk_for=_write_risk)
 def write_file(ws: Workspace, path: str, content: str) -> ToolResult:
-    """Write text to a file, creating it or replacing what it contains."""
+    """Write a new text file. Use edit_file to change or add to a file that already exists."""
     try:
         file = ws.resolve(path)
     except ValueError as error:
         return ToolResult(False, f"Error: {error}.", "outside the working folder")
     if file.is_dir():
         return ToolResult(False, f"Error: {path} is a folder.", "is a folder")
+    exists = file.is_file()
+    if exists and not _may_replace(ws, file):
+        name = ws.relative(file)
+        shown = read_file(ws, path)
+        message = (f"Error: {name} already exists, so nothing was written. Use edit_file to change part of it. "
+                   f"If all of it should be replaced, call write_file again. It contains:\n{shown.output}")
+        if file in ws._showing and len(message) <= RESULT_CHARS:
+            return ToolResult(False, message, "already exists")
+        ws._showing.pop(file, None)
+        return ToolResult(False, f"Error: {name} already exists and is too long to rewrite safely, so nothing was "
+                          "written. Use edit_file to change part of it, or write to a new file name.", "already exists")
     try:
         file.parent.mkdir(parents=True, exist_ok=True)
-        file.write_text(content, encoding="utf-8")
+        if exists:
+            replace_content(ws, file, content)
+        else:
+            file.write_text(content, encoding="utf-8")
     except OSError as error:
         return ToolResult(False, f"Error: cannot write {path}: {error}.", "cannot write")
     lines = len(content.splitlines())

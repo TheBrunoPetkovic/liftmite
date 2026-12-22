@@ -148,8 +148,9 @@ def login(ws: Workspace, url: str) -> ToolResult:
         browser.start_login(url)
     except BrowserError as error:
         return ToolResult(False, f"Error: {error}.", "could not open the login window")
-    reply = ws.ask(f"I opened a browser window at {url}. Log in there, then type done here.") if ws.ask else "done"
-    if reply is None or reply.strip().lower() in ("cancel", "no", "ne", "stop"):
+    reply = ws.ask(f"I opened a browser window at {url}. Log in there, then come back here.",
+                   ["Done, I am logged in", "Cancel"]) if ws.ask else "done"
+    if reply is None or reply.strip().lower() in ("", "cancel", "no", "ne", "stop"):
         try:
             browser.finish_login()
         except Exception:

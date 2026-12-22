@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import shlex
+import signal
 import threading
 import time
 from datetime import datetime
-from typing import Optional
+from typing import Callable, Optional, Sequence
 
 from rich.text import Text
 from textual import events, work
@@ -21,7 +24,7 @@ from .banner import banner_text
 from pathlib import Path
 
 from .agent import ASK_DANGEROUS, PERMISSION_MODES, Agent, Outcome, Permissions
-from .config import SESSIONS_DIR, TRACES_DIR, Config, load_config
+from .config import SESSIONS_DIR, TRACES_DIR, Config, load_config, set_config_value
 from .conversation import Conversation, new_session_id
 from .llm import LLMError, chat_stream, count_tokens, server_info
 from .markup import render_text
@@ -30,19 +33,31 @@ from .prompt import build_prompt, estimate_prompt_tokens
 from .system_prompt import system_prompt
 from .tools import REGISTRY, Tool, Workspace
 from .tools import web as web_tools
+from .tools.edit import undo
 from .tools.router import EmbeddingRouter
 from .web.browser import shutdown_browser
 from .tracing import TraceWriter
 from . import server as model_server
 from .setup_screen import SetupScreen
+from .add_mcp_screen import AddMcpScreen
+from .local_models import LocalModel, describe
+from .model_screen import ModelScreen
+from .backend_screen import BackendScreen
+from .actions import SKIPPED
+from .ask_card import AskCard
+from . import strata
+from .mcp import MCPManager, ServerStatus
 
 # Slash commands, grouped. Each entry: (name, description).
 COMMANDS: list[tuple[str, list[tuple[str, str]]]] = [
-    ("CHAT", [("clear", "start a new conversation"), ("compact", "summarize older messages now")]),
-    ("AGENT", [("thinking", "turn the model's reasoning on or off"),
+    ("CHAT", [("clear", "start a new conversation"), ("compact", "summarize older messages now"),
+              ("undo", "take back the last change to a file")]),
+    ("AGENT", [("backend", "what runs the model: llama.cpp or Strata"),
+               ("model", "switch to another model on this computer"),
+               ("thinking", "turn the model's reasoning on or off"),
                ("tool_embeddings", "choose tools by meaning (needs the embedding server)"),
                ("permissions", "when liftmite asks before acting")]),
-    ("OTHER", [("setup", "pick and download a model"), ("trace", "where this session's trace is"), ("help", "commands and keys"), ("exit", "quit liftmite")]),
+    ("OTHER", [("add_mcp", "connect an app (MCP server)"), ("mcp", "connected apps (MCP servers); /mcp reload"), ("setup", "pick and download a model"), ("trace", "where this session's trace is"), ("help", "commands and keys"), ("exit", "quit liftmite")]),
 ]
 
 
@@ -164,8 +179,11 @@ class ToolLine(Vertical):
                 icon = (icon[0] + " ", C.TEAL)
             line = Text.assemble(icon, (self.tool_name, f"bold {C.TEXT}"), (f"  {arg}", C.GRAY))
         if self.tool_name == "ask_user":
-            line = Text.assemble(("? ", C.WARN), (arg, C.STRONG))
-        sub = self.summary or ("waiting for your answer…" if self.tool_name == "ask_user" else "working…")
+            if self.state == "running":  # the card above the input shows the question
+                self.head.update(Text.assemble(("? ", C.WARN), ("waiting for your answer…", C.GRAY)))
+                return
+            line = Text.assemble(("? ", C.WARN), (self.arg, C.STRONG))
+        sub = self.summary or "working…"
         color = C.DIM if self.state != "ok" else C.GRAY
         self.head.update(line + Text("\n") + Text.assemble(("  └ ", C.DIM), (sub, color)))
 
@@ -202,7 +220,11 @@ class RiskCard(Static):
         head.append(f"  {self.arg}", style=C.GRAY)
         lines = [head]
         if self.consequence:
-            lines.append(Text(self.consequence, style=C.GRAY))
+            for line in self.consequence.split("\n"):
+                color = C.GRAY
+                if self.tool.group == "files" and line.startswith(("- ", "+ ")):  # a change to a file
+                    color = C.DANGER if line.startswith("- ") else C.ACCENT
+                lines.append(Text(line, style=color))
         choices = Text()
         choices.append_text(C.pill("y  allow", C.AGENT_PILL, self.caps))
         choices.append("  ")
@@ -343,9 +365,10 @@ class UIBridge:
             return "stop"
         return holder.get("choice", "deny")
 
-    def ask_user(self, question: str) -> Optional[str]:
+    def ask_user(self, question: str, options: Sequence[str] = ()) -> Optional[str]:
+        """The user's reply, "" if they skipped the question, None if they stopped the task."""
         event, holder = threading.Event(), {}
-        self.app.call_from_thread(self.app.wait_for_answer, event, holder)
+        self.app.call_from_thread(self.app.wait_for_answer, question, list(options), event, holder)
         if not self._wait(event):
             self.app.call_from_thread(self.app.clear_pending)
             return None
@@ -372,10 +395,11 @@ class NoticeBox(MessageBox):
 class SlashMenu(Static):
     """Grouped command list that opens above the input when "/" is typed, filtered fuzzily."""
 
-    def __init__(self) -> None:
+    def __init__(self, status_of: Optional[Callable[[str], Optional[tuple[str, str]]]] = None) -> None:
         super().__init__(id="menu")
         self.items: list[tuple[str, str, str, list[int]]] = []  # (group, name, description, hits)
         self.selected = 0
+        self.status_of = status_of or (lambda name: None)  # current value of a setting, shown beside it
 
     @property
     def is_open(self) -> bool:
@@ -388,6 +412,13 @@ class SlashMenu(Static):
                 hits = fuzzy_match(query, name)
                 if hits is not None:
                     self.items.append((group, name, description, hits))
+        if query:
+            # Typing picks the best match: the exact name, then a name that starts with it, then the
+            # first fuzzy match ("/mcp" must run /mcp, not /add_mcp that comes first in the list).
+            names = [item[1] for item in self.items]
+            exact = [i for i, n in enumerate(names) if n == query]
+            prefix = [i for i, n in enumerate(names) if n.startswith(query)]
+            self.selected = (exact or prefix or [0])[0]
         self.selected = min(self.selected, max(0, len(self.items) - 1))
         self.set_class(True, "open")
         self.refresh(layout=True)
@@ -408,6 +439,9 @@ class SlashMenu(Static):
         if not self.items:
             return Text("  no matching command", style=C.DIM)
         lines, last_group = [], None
+        name_width = max(len(name) for _, name, _, _ in self.items) + 2
+        statuses = {name: self.status_of(name) for _, name, _, _ in self.items}
+        status_width = max((len(st[0]) for st in statuses.values() if st), default=0)
         for i, (group, name, description, hits) in enumerate(self.items):
             if group != last_group:
                 lines.append(Text(f" {group}", style=f"{C.DIM}"))
@@ -421,7 +455,12 @@ class SlashMenu(Static):
                     line.append(ch, style=f"bold {C.AGENT_PILL}{bg}")
                 else:
                     line.append(ch, style=(f"bold {C.STRONG}" if selected and not hits else C.STRONG if selected else C.TEXT) + bg)
-            line.append(" " * max(1, 10 - len(name)), style=bg.strip() or None)
+            line.append(" " * max(1, name_width - len(name)), style=bg.strip() or None)
+            if status_width:
+                status = statuses.get(name)
+                value, color = status if status else ("", C.DIM)
+                line.append(value.ljust(status_width), style=f"bold {color}{bg}" if value else bg.strip() or None)
+                line.append("  ", style=bg.strip() or None)
             line.append(description, style=(C.GRAY if selected else C.DIM) + bg)
             pad = max(0, self.size.width - line.cell_len)
             line.append(" " * pad, style=bg.strip() or None)
@@ -434,7 +473,7 @@ class PromptInput(Input):
     """The text field; arrow keys, Tab and Esc are routed to the slash menu or input history."""
 
     async def _on_key(self, event: events.Key) -> None:
-        if self.app.handle_prompt_key(event.key):  # type: ignore[attr-defined]
+        if self.app.handle_prompt_key(event.key, event.character):  # type: ignore[attr-defined]
             event.stop()
             event.prevent_default()
             return
@@ -511,6 +550,12 @@ class LiftmiteApp(App):
     #menu {{ display: none; height: auto; margin: 0 1; padding: 0 0;
              border: round {C.TRACK}; background: ansi_default; }}
     #menu.open {{ display: block; }}
+    #askcard {{ height: auto; max-height: 70%; margin: 0 1; padding: 0 1; border: round {C.INPUT_BORDER};
+                background: ansi_default; }}
+    #askquestion {{ height: auto; margin: 1 0; }}
+    .askoption {{ height: auto; }}
+    .askoption:hover {{ text-style: bold; }}
+    #askhint {{ height: auto; margin: 1 0 0 0; }}
     #inputbox {{ height: auto; margin: 0 1; padding: 0 1; border: round {C.INPUT_BORDER};
                  border-title-color: {C.GRAY}; border-title-background: ansi_default; }}
     #inputrow {{ height: 1; }}
@@ -533,6 +578,7 @@ class LiftmiteApp(App):
         # draws on whatever background the terminal already has instead of painting its own.
         super().__init__(ansi_color=True)
         self.config = config
+        model_server.closing.clear()
         self.model_label = config.model
         self.server_status = "checking server…"
         self.server_online: Optional[bool] = None
@@ -541,6 +587,7 @@ class LiftmiteApp(App):
         self.history: list[str] = []  # what you typed, for the arrow keys
         self.history_index: Optional[int] = None
         self.workspace = Workspace(Path.cwd())
+        self.mcp = MCPManager(config.mcp_servers, self.workspace.root)
         web_tools.ENGINE["name"] = config.browser_engine
         self.permissions = Permissions(config.permissions)
         self.thinking = config.thinking
@@ -548,6 +595,8 @@ class LiftmiteApp(App):
         if config.tool_embeddings:
             self.embedder = EmbeddingRouter(config.embedding_url, config.embedding_threshold)
         self.pending: Optional[tuple[str, threading.Event, dict]] = None  # ("confirm"|"answer"|"server", event, holder)
+        self.embeddings_starting = False
+        self.model_path: Optional[Path] = None   # the file the running server has loaded
         self.server_offered = False   # the Y/n offer to start llama-server is made once per launch
         self.server_starting = False
         self._new_session()
@@ -558,8 +607,9 @@ class LiftmiteApp(App):
         self.conversation = Conversation(
             session_id, SESSIONS_DIR, system=system_prompt(str(self.workspace.root)))
         self.trace = TraceWriter(TRACES_DIR, session_id)
-        self.agent = Agent(self.workspace, self.config.server_url, self.config.model,
+        self.agent = Agent(self.workspace, self.config.url, self.config.model_name,
                            self.config.context_budget, self.permissions, self.trace)
+        self.agent.strict_json = self.config.strict_json
         self.agent.thinking = self.thinking
         self.agent.embedder = self.embedder
 
@@ -568,7 +618,7 @@ class LiftmiteApp(App):
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="chat"):
             yield Static(self._banner(), id="banner")
-        yield SlashMenu()
+        yield SlashMenu(self.command_status)
         with Vertical(id="inputbox"):
             with Horizontal(id="inputrow"):
                 yield Static("› ", id="prompt")
@@ -585,13 +635,70 @@ class LiftmiteApp(App):
             self.server_offered = True  # the setup takes care of the server
             self.call_after_refresh(self.open_setup, False)
         self.check_server()
+        if self.config.mcp_servers:
+            self.start_mcp()
 
     def on_unmount(self) -> None:
+        model_server.stop_started()
         shutdown_browser()
+        self.mcp.shutdown()
+
+    # --- MCP servers
+
+    @work(thread=True, exclusive=True, group="mcp")
+    def start_mcp(self) -> None:
+        self.mcp.start_all()
+        self.call_from_thread(self._mcp_started)
+
+    def _mcp_started(self) -> None:
+        line = Text.assemble(("connected apps · ", C.DIM))
+        for i, status in enumerate(self.mcp.status.values()):
+            if i:
+                line.append("  ·  ", style=C.DIM)
+            if status.state == "ready":
+                line.append(status.name, style=C.ACCENT)
+                line.append(f" {len(status.tools)} tools", style=C.DIM)
+            elif status.state == "failed":
+                line.append(status.name, style=C.DANGER)
+                line.append(" failed (/mcp)", style=C.DIM)
+            else:
+                line.append(f"{status.name} {status.state}", style=C.DIM)
+        self.chat.mount(Static(line, classes="serverline"))
+
+    def _mcp_added(self, name: Optional[str]) -> None:
+        self.input.focus()
+        if not name:
+            return
+        self.config.mcp_servers[name] = self.mcp.config.get(name, {})
+        status = self.mcp.status.get(name)
+        count = len(status.tools) if status else 0
+        self.chat.mount(Static(Text.assemble(("connected apps · ", C.DIM), (name, C.ACCENT), (f" {count} tools added", C.DIM)),
+                               classes="serverline"))
+        self.chat.scroll_end(animate=False)
+
+    def _mcp_report(self) -> Text:
+        if not self.mcp.status:
+            return Text.assemble(("No MCP servers set up. ", C.STRONG),
+                                 ("Type /add_mcp to connect one, or add it under [mcp_servers] in ~/.liftmite/config.toml.", C.GRAY))
+        out = Text()
+        for i, status in enumerate(self.mcp.status.values()):
+            if i:
+                out.append("\n")
+            color = {"ready": C.ACCENT, "failed": C.DANGER}.get(status.state, C.GRAY)
+            out.append(status.name, style=f"bold {color}")
+            out.append(f"  {status.state}", style=C.GRAY)
+            if status.title and status.title != status.name:
+                out.append(f" · {status.title}", style=C.DIM)
+            if status.error:
+                out.append(f"\n  {status.error}", style=C.GRAY)
+                out.append(f"\n  log: ~/.liftmite/mcp/{status.name}.log", style=C.DIM)
+            if status.tools:
+                out.append("\n  " + ", ".join(status.tools), style=C.CODE)
+        return out
 
     def on_click(self, event: events.Click) -> None:
         """A click anywhere (background, a message, the bars) puts the cursor back in the input."""
-        if isinstance(self.screen, SetupScreen):
+        if isinstance(self.screen, (SetupScreen, AddMcpScreen, ModelScreen, BackendScreen)):
             return
         if not self.input.has_focus:
             self.input.focus()
@@ -615,11 +722,12 @@ class LiftmiteApp(App):
 
     @work(thread=True, exclusive=True, group="server")
     def check_server(self) -> None:
-        info = server_info(self.config.server_url)
+        info = server_info(self.config.url)
         self.call_from_thread(self._server_checked, info)
 
     def _server_checked(self, info) -> None:
         self.server_online = info.online
+        self.model_path = Path(info.model_path) if info.model_path else None
         if info.online:
             self.server_status = "server ready"
             if info.model_name:
@@ -692,7 +800,7 @@ class LiftmiteApp(App):
         self.chat.mount(line)
         self.chat.scroll_end(animate=False)
         started = time.monotonic()
-        name = plan.model.name if plan.model else "the model"
+        name = plan.model.name if plan.model else plan.name or "the model"
         timer = self.set_interval(1, lambda: line.update(Text(
             f"· loading {name} … {int(time.monotonic() - started)} s", style=C.DIM)))
         self.start_server(plan, line, timer, started)
@@ -701,12 +809,14 @@ class LiftmiteApp(App):
     def start_server(self, plan, line: Static, timer, started: float) -> None:
         try:
             process = model_server.start(plan)
-            ready, error = model_server.wait_until_ready(self.config.server_url, process)
+            ready, error = model_server.wait_until_ready(self.config.url, process, log=plan.log)
         except OSError as exc:
-            ready, error = False, f"could not start llama-server: {exc}"
-        self.call_from_thread(self._server_start_done, ready, error, line, timer, time.monotonic() - started)
+            ready, error = False, f"could not start {plan.program}: {exc}"
+        if model_server.closing.is_set():
+            return
+        self.call_from_thread(self._server_start_done, plan, ready, error, line, timer, time.monotonic() - started)
 
-    def _server_start_done(self, ready: bool, error: str, line: Static, timer, seconds: float) -> None:
+    def _server_start_done(self, plan, ready: bool, error: str, line: Static, timer, seconds: float) -> None:
         timer.stop()
         self.server_starting = False
         if not self.busy and not self.pending:
@@ -714,16 +824,226 @@ class LiftmiteApp(App):
         if ready:
             line.update(Text.assemble(
                 (f"· model server ready in {seconds:.0f} s · ", C.DIM),
-                ("it keeps running after you quit; log: ~/.liftmite/llama-server.log", C.DIM)))
+                (f"it stops when you exit liftmite; log: ~/.liftmite/{plan.log.name}", C.DIM)))
             self.check_server()
         else:
             self.server_status = "server offline"
             self._refresh_banner()
             line.update(Text.assemble(("The model server did not start: ", C.WARN), (error, C.GRAY)))
 
+    # --- /model: restart the server with another model
+
+    def open_model_picker(self, args: list[str]) -> None:
+        if self.busy or self.server_starting:
+            self._notice(Text("Wait until liftmite has finished, then type /model again.", style=C.GRAY))
+        elif self.config.backend == "strata":
+            self._notice(Text("/model lists models for llama.cpp, and liftmite is using Strata now. Install Strata's "
+                              "models in the Strata app and choose between them with /backend. "
+                              "/backend llama.cpp switches back.", style=C.GRAY))
+        elif not model_server.is_local(self.config.server_url):
+            self._notice(Text(f"The model server at {self.config.server_url} is not on this computer, "
+                              "so liftmite cannot change its model.", style=C.GRAY))
+        elif args:
+            path = Path(" ".join(args)).expanduser()
+            model = describe(path.resolve()) if path.is_file() else None
+            if model is None or model.problem:
+                self._notice(Text(f"{path}: {model.problem if model else 'there is no such file'}.", style=C.GRAY))
+            else:
+                self.switch_model(model)
+        elif not isinstance(self.screen, ModelScreen):
+            self.push_screen(ModelScreen(self.config, self.model_path, self._model_picked))
+
+    def _model_picked(self, model: Optional[LocalModel]) -> None:
+        self.input.focus()
+        if model:
+            self.switch_model(model)
+
+    def switch_model(self, model: LocalModel) -> None:
+        plan = model_server.llama_plan(self.config, model.path)
+        if plan.error:
+            self._notice(Text(plan.error, style=C.GRAY))
+            return
+        self._remove_banner()
+        self.server_starting = True
+        self.input.placeholder = "The model is loading… you can already type"
+        line = Static(Text(f"· switching to {model.name} …", style=C.DIM), classes="serverline")
+        self.chat.mount(line)
+        self.chat.scroll_end(animate=False)
+        started = time.monotonic()
+        timer = self.set_interval(1, lambda: line.update(Text(
+            f"· loading {model.name} … {int(time.monotonic() - started)} s", style=C.DIM)))
+        self.run_switch(model, plan, self.model_path, line, timer, started)
+
+    @work(thread=True, exclusive=True, group="server-start")
+    def run_switch(self, model: LocalModel, plan, old: Optional[Path], line: Static, timer, started: float) -> None:
+        url = self.config.server_url
+        restored = False
+        error = model_server.stop_running(url)
+        if error:
+            restored = True  # nothing was stopped, so the old model still runs
+        else:
+            ready, error = self._start_and_wait(plan)
+            if ready:
+                error = ""
+            elif old and old.is_file():
+                restored, _ = self._start_and_wait(model_server.llama_plan(self.config, old))
+        if model_server.closing.is_set():
+            return
+        self.call_from_thread(self._switch_done, model, plan, error, restored, line, timer,
+                              time.monotonic() - started)
+
+    def _start_and_wait(self, plan, url: str = "") -> tuple[bool, str]:
+        try:
+            process = model_server.start(plan)
+        except OSError as exc:
+            return False, f"could not start {plan.program}: {exc}"
+        ready, error = model_server.wait_until_ready(url or self.config.server_url, process, log=plan.log)
+        if not ready and process.poll() is None:
+            process.terminate()  # still loading after the time limit: free the memory and the port
+            try:
+                process.wait(timeout=10)
+            except Exception:
+                process.kill()
+        return ready, error
+
+    def _switch_done(self, model: LocalModel, plan, error: str, restored: bool, line: Static, timer,
+                     seconds: float) -> None:
+        timer.stop()
+        self.server_starting = False
+        self.input.placeholder = "Ask liftmite anything…"
+        if not error:
+            if self.config.server_command:
+                self.config.server_command = shlex.join(plan.command)
+                set_config_value("server_command", self.config.server_command)
+            self.config.model_file = str(model.path)
+            set_config_value("model_file", self.config.model_file)
+            line.update(Text.assemble(("· now using ", C.DIM), (model.name, C.ACCENT),
+                                      (f" · ready in {seconds:.0f} s · used from now on", C.DIM)))
+        else:
+            after = "The previous model is running again." if restored else "No model is running; type /model to pick one."
+            line.update(Text.assemble((f"Could not switch to {model.name}: ", C.WARN),
+                                      (model_server.explain(error), C.GRAY), (f"\n{after}", C.STRONG)))
+        self.chat.scroll_end(animate=False)
+        self.check_server()
+
+    # --- /backend: llama.cpp or Strata
+
+    def open_backend_picker(self, args: list[str]) -> None:
+        name = args[0].lower() if args else ""
+        backend = {"llama": "llama.cpp", "llama.cpp": "llama.cpp", "llama-server": "llama.cpp",
+                   "strata": "strata"}.get(name)
+        if self.busy or self.server_starting:
+            self._notice(Text("Wait until liftmite has finished, then type /backend again.", style=C.GRAY))
+        elif args and backend is None:
+            self._notice(Text(f"There is no backend called {name}. Use /backend llama.cpp or /backend strata.", style=C.GRAY))
+        elif backend:
+            self.switch_backend(backend)
+        elif not isinstance(self.screen, BackendScreen):
+            self.push_screen(BackendScreen(self.config, self._backend_picked))
+
+    def _backend_picked(self, choice: Optional[tuple[str, str]]) -> None:
+        self.input.focus()
+        if choice:
+            self.switch_backend(*choice)
+
+    def switch_backend(self, backend: str, strata_model: str = "") -> None:
+        self._remove_banner()
+        self.server_starting = True
+        self.input.placeholder = "The model is loading… you can already type"
+        label = "Strata" if backend == "strata" else "llama.cpp"
+        line = Static(Text(f"· switching to {label} …", style=C.DIM), classes="serverline")
+        self.chat.mount(line)
+        self.chat.scroll_end(animate=False)
+        started = time.monotonic()
+        timer = self.set_interval(1, lambda: line.update(Text(
+            f"· switching to {label} … {int(time.monotonic() - started)} s", style=C.DIM)))
+        self.run_backend_switch(backend, strata_model, label, line, timer, started)
+
+    @work(thread=True, exclusive=True, group="server-start")
+    def run_backend_switch(self, backend: str, strata_model: str, label: str, line: Static, timer,
+                           started: float) -> None:
+        try:
+            error, after = self._change_backend(backend, strata_model)
+        except Exception as exc:  # never leave the app waiting for a server
+            error, after = str(exc), "Type /backend to try again."
+        if model_server.closing.is_set():
+            return
+        self.call_from_thread(self._backend_done, backend, strata_model, label, error, after, line, timer,
+                              time.monotonic() - started)
+
+    def _change_backend(self, backend: str, strata_model: str) -> tuple[str, str]:
+        """Get the chosen server running. Returns (error, "") or ("", a remark), or an error and what
+        became of the server used so far."""
+        config = self.config
+        is_strata = backend == "strata"
+        url = config.strata_url if is_strata else config.server_url
+        running = server_info(url, timeout=2)
+        if running.online and is_strata and running.service != "strata":
+            return f"{url} is used by another program. Set strata_url in ~/.liftmite/config.toml.", ""
+        if running.online and not is_strata and running.service == "strata":
+            return f"{url} is Strata's address. Set server_url in ~/.liftmite/config.toml.", ""
+        if running.online and strata_model in ("", running.model_name):
+            return "", ""
+        plan = model_server.strata_plan(config, strata_model) if is_strata else model_server.llama_plan(config)
+        if plan.error:
+            return plan.error, ""
+
+        # Free the memory first, and remember how to bring back what was stopped.
+        back, remark = None, ""
+        if is_strata:
+            old = server_info(config.server_url, timeout=1)
+            if running.online:  # another Strata model
+                back = (model_server.strata_plan(config, running.model_name or ""), url)
+                if not strata.stop():
+                    return "the Strata app runs this server, so change its model there", ""
+            elif old.online and model_server.is_local(config.server_url):
+                problem = model_server.stop_running(config.server_url)
+                if problem:
+                    remark = f"llama-server still uses memory: {problem}"
+                else:
+                    path = Path(old.model_path) if old.model_path else None
+                    back = (model_server.llama_plan(config, path if path and path.is_file() else None),
+                            config.server_url)
+        else:
+            old = server_info(config.strata_url, timeout=1)
+            if old.service == "strata":
+                if strata.stop():
+                    back = (model_server.strata_plan(config, old.model_name or ""), config.strata_url)
+                else:
+                    remark = "the Strata app still runs its model; stop it there to free the memory"
+
+        ready, error = self._start_and_wait(plan, url)
+        if ready:
+            return "", remark
+        if back and not back[0].error and self._start_and_wait(*back)[0]:
+            return error, "The previous model is running again."
+        return error, "The previous model could not be started again; type /backend to try." if back else ""
+
+    def _backend_done(self, backend: str, strata_model: str, label: str, error: str, remark: str, line: Static,
+                      timer, seconds: float) -> None:
+        timer.stop()
+        self.server_starting = False
+        self.input.placeholder = "Ask liftmite anything…"
+        if error:
+            line.update(Text.assemble((f"Could not switch to {label}: ", C.WARN), (model_server.explain(error), C.GRAY),
+                                      (f"\n{remark}" if remark else "", C.STRONG)))
+        else:
+            self.config.backend = backend
+            set_config_value("backend", backend)
+            if strata_model:
+                self.config.strata_model = strata_model
+                set_config_value("strata_model", strata_model)
+            self.agent.server_url, self.agent.model = self.config.url, self.config.model_name
+            self.agent.strict_json = self.config.strict_json
+            line.update(Text.assemble(("· now using ", C.DIM), (label, C.ACCENT),
+                                      (f" · ready in {seconds:.0f} s · used from now on", C.DIM),
+                                      (f"\n{remark}" if remark else "", C.GRAY)))
+        self.chat.scroll_end(animate=False)
+        self.check_server()
+
     # --- keys
 
-    def handle_prompt_key(self, key: str) -> bool:
+    def handle_prompt_key(self, key: str, character: Optional[str] = None) -> bool:
         """Called by the input for each key; returns True when the key was used here."""
         if self.pending and self.pending[0] == "server":
             if key in ("y", "Y", "enter"):
@@ -736,6 +1056,8 @@ class LiftmiteApp(App):
             if choice:
                 self.resolve_confirmation(choice)
             return True  # nothing else can be typed while a risk card waits
+        if self.pending and self.pending[0] == "answer":
+            return self._handle_question_key(self.pending[2]["card"], key, character)
         if self.menu.is_open:
             if key in ("up", "down"):
                 self.menu.move(-1 if key == "up" else 1)
@@ -767,8 +1089,29 @@ class LiftmiteApp(App):
             return True
         return False
 
+    def _handle_question_key(self, card: AskCard, key: str, character: Optional[str]) -> bool:
+        if key == "escape":
+            self.answer_question(SKIPPED)
+            return True
+        if self.input.value or not card.options:
+            return key in ("up", "down")
+        if key in ("up", "down"):
+            card.move(-1 if key == "up" else 1)
+            return True
+        if character and character in "1234"[:len(card.options)] and not card.digit:
+            card.pick(character)
+            return True
+        if card.digit and character and character.isprintable():
+            self.input.value = card.digit  # "2" was the start of a typed answer such as "2 weeks"
+            self.input.cursor_position = 1
+        card.digit = ""
+        return False
+
     def on_input_changed(self, event: Input.Changed) -> None:
         value = event.value
+        if self.pending and self.pending[0] == "answer":
+            self.pending[2]["card"].set_typing(bool(value))
+            return  # an answer may start with "/", like a path
         if value.startswith("/") and " " not in value:
             self.menu.open(value[1:])
         elif self.menu.is_open:
@@ -789,12 +1132,9 @@ class LiftmiteApp(App):
         if self.server_starting and text and not text.startswith("/"):
             return  # the message stays in the box until the server is ready
         if self.pending and self.pending[0] == "answer":
+            text = text or self.pending[2]["card"].choice
             if text:
-                self.input.value = ""
-                _, event, holder = self.pending
-                holder["text"] = text
-                self.clear_pending()
-                event.set()
+                self.answer_question(text)
             return
         if not text:
             return
@@ -816,7 +1156,7 @@ class LiftmiteApp(App):
             self.open_url(url)
 
     def action_stop(self) -> None:
-        if isinstance(self.screen, SetupScreen):
+        if isinstance(self.screen, (SetupScreen, AddMcpScreen, ModelScreen, BackendScreen)):
             self.screen.cancel()
             return
         if self.busy:
@@ -888,6 +1228,34 @@ class LiftmiteApp(App):
                 )
             self.chat.mount(NoticeBox(content, self.config.pill_caps))
             self.chat.scroll_end(animate=False)
+        elif name == "undo":
+            if self.busy:
+                self._notice(Text("Wait until liftmite has finished, then type /undo again.", style=C.GRAY))
+            else:
+                self._notice(Text(undo(self.workspace), style=C.GRAY))
+        elif name == "backend":
+            self.open_backend_picker(args)
+        elif name == "model":
+            self.open_model_picker(args)
+        elif name == "add_mcp":
+            if self.busy:
+                self._notice(Text("Wait until liftmite has finished, then type /add_mcp again.", style=C.GRAY))
+            elif not isinstance(self.screen, AddMcpScreen):
+                self.push_screen(AddMcpScreen(self.mcp, " ".join(args), self.config.pill_caps, self._mcp_added))
+        elif name == "mcp":
+            if args and args[0] == "reload":
+                if self.busy:
+                    self._notice(Text("Wait until liftmite has finished, then reload.", style=C.GRAY))
+                    return
+                self.mcp.shutdown()
+                fresh = load_config()
+                self.config.mcp_servers = fresh.mcp_servers
+                self.mcp = MCPManager(fresh.mcp_servers, self.workspace.root)
+                self._notice(Text("Reconnecting the MCP servers…", style=C.GRAY))
+                if fresh.mcp_servers:
+                    self.start_mcp()
+            else:
+                self._notice(self._mcp_report())
         elif name == "setup":
             if self.busy:
                 self._notice(Text("Wait until liftmite has finished, then type /setup again.", style=C.GRAY))
@@ -902,9 +1270,31 @@ class LiftmiteApp(App):
             self.chat.mount(NoticeBox(Text(f"Unknown command /{name}. Type / to see commands.", style=C.GRAY), self.config.pill_caps))
             self.chat.scroll_end(animate=False)
 
+    def command_status(self, name: str) -> Optional[tuple[str, str]]:
+        """The current value of a setting command, shown beside it in the / menu."""
+        if name == "backend":
+            return ("strata" if self.config.backend == "strata" else "llama.cpp", C.STRONG)
+        if name == "thinking":
+            return ("on", C.ACCENT) if self.thinking else ("off", C.DIM)
+        if name == "tool_embeddings":
+            if self.embeddings_starting:
+                return ("starting", C.WARN)
+            return ("on", C.ACCENT) if self.embedder is not None else ("off", C.DIM)
+        if name == "permissions":
+            mode = self.permissions.mode
+            return (mode, C.DANGER if mode == "yolo" else C.ACCENT if mode == "always" else C.STRONG)
+        return None
+
     @work(thread=True, exclusive=True, group="embeddings")
     def enable_embeddings(self) -> None:
         """Turn on the embedding router, after checking that its server answers."""
+        self.embeddings_starting = True
+        try:
+            self._enable_embeddings()
+        finally:
+            self.embeddings_starting = False
+
+    def _enable_embeddings(self) -> None:
         embedder = EmbeddingRouter(self.config.embedding_url, self.config.embedding_threshold)
         try:
             embedder.ensure_index()
@@ -940,6 +1330,7 @@ class LiftmiteApp(App):
         lines.append(Text(""))
         lines.append(Text("Keys", style=f"bold {C.STRONG}"))
         for key, description in [("⏎", "send"), ("↑ ↓", "previous messages"), ("y / a / n", "allow, always allow or deny an action"),
+                                 ("esc", "skip a question from liftmite"),
                                  ("click", "a tool line shows its full result"), ("ctrl+c", "stop the answer"), ("ctrl+d", "quit")]:
             lines.append(Text.assemble((f"  {key:<10}", C.CODE), (description, C.GRAY)))
         return Text("\n").join(lines)
@@ -967,7 +1358,7 @@ class LiftmiteApp(App):
 
     @work(thread=True, exclusive=True, group="llm")
     def generate(self, conversation: Conversation, agent: Agent, message: AgentMessage, text: str) -> None:
-        conversation.add_user(text, count_tokens(self.config.server_url, text))
+        conversation.add_user(text, count_tokens(self.config.url, text))
         started = time.monotonic()
         outcome = agent.run(conversation, UIBridge(self, message), self.stop_event.is_set)
         self.call_from_thread(self._finished, conversation, message, outcome, time.monotonic() - started)
@@ -990,11 +1381,25 @@ class LiftmiteApp(App):
         self.clear_pending()
         event.set()
 
-    def wait_for_answer(self, event: threading.Event, holder: dict) -> None:
+    def wait_for_answer(self, question: str, options: list[str], event: threading.Event, holder: dict) -> None:
+        card = AskCard(question, options, self.config.pill_caps, self.answer_question)
+        holder["card"] = card
+        self.menu.close()
+        self.mount(card, before=self.query_one("#inputbox"))
         self.pending = ("answer", event, holder)
-        self.input.placeholder = "Type your answer for liftmite…"
+        card.set_typing(bool(self.input.value))
+        self.input.placeholder = "or type your own answer…" if options else "type your answer…"
         self.query_one("#hint").display = True
         self.chat.scroll_end(animate=False)
+
+    def answer_question(self, text: str) -> None:
+        if not self.pending or self.pending[0] != "answer":
+            return
+        _, event, holder = self.pending
+        holder["text"] = text
+        self.clear_pending()
+        self.input.value = ""
+        event.set()
 
     def clear_pending(self) -> None:
         if self.pending and "card" in self.pending[2] and self.pending[2]["card"].is_attached:
@@ -1048,7 +1453,8 @@ class LiftmiteApp(App):
     def run_compaction(self, conversation: Conversation, trace: TraceWriter, line: Static,
                        keep_share: Optional[float]) -> None:
         kwargs = {} if keep_share is None else {"keep_share": keep_share}
-        result = compact(conversation, self.config.server_url, self.config.model, trace, **kwargs)
+        result = compact(conversation, self.config.url, self.config.model_name, trace,
+                         attempts=1 if self.config.strict_json else 2, **kwargs)
         self.call_from_thread(self._compacted, conversation, result, line)
 
     def _compacted(self, conversation: Conversation, result, line: Static) -> None:
@@ -1062,8 +1468,21 @@ class LiftmiteApp(App):
         self._set_busy(False)
 
 
+def _stop_on_hangup() -> None:
+    """Closing the terminal window ends liftmite without /exit; stop its server then too."""
+    def hangup(number, frame) -> None:
+        model_server.stop_started(timeout=1)
+        signal.signal(number, signal.SIG_DFL)
+        os.kill(os.getpid(), number)
+
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, hangup)
+
+
 def main() -> None:
     import sys
+
+    _stop_on_hangup()
 
     if len(sys.argv) > 1 and sys.argv[1] == "replay":
         from .replay import main as replay_main

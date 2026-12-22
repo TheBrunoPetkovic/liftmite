@@ -309,13 +309,18 @@ class SetupScreen(Screen):
         if not start_server:
             self._finish("saved")
             return
+        if self.config.backend != "llama.cpp":
+            self._add(Text.assemble(("· ", C.DIM), ("liftmite is using Strata now. ", C.STRONG),
+                                    ("Type /backend llama.cpp to run this model.", C.GRAY)))
+            self._finish("saved")
+            return
         if server_info(self.config.server_url, timeout=1).online:
             self._add(Text.assemble(("· ", C.DIM), ("A model server is already running. ", C.STRONG),
                                     ("The new model is used the next time it starts: quit the running server, "
                                      "then open liftmite again.", C.GRAY)))
             self._finish("saved")
             return
-        plan = model_server.plan(self.config)
+        plan = model_server.llama_plan(self.config)
         if plan.error:
             self._add(self._fail(plan.error))
             self._finish("saved")
@@ -327,10 +332,12 @@ class SetupScreen(Screen):
             ready, error = model_server.wait_until_ready(self.config.server_url, process, self.stop.is_set)
         except OSError as exc:
             ready, error = False, str(exc)
+        if model_server.closing.is_set():
+            return
         self._live(Text())
         if ready:
-            self._add(self._ok(f"model server ready in {time.monotonic() - started:.0f} s · it keeps running "
-                               "after you quit; log: ~/.liftmite/llama-server.log"))
+            self._add(self._ok(f"model server ready in {time.monotonic() - started:.0f} s · it stops when "
+                               "you exit liftmite; log: ~/.liftmite/llama-server.log"))
             self._finish("ready")
         else:
             self._add(self._fail(f"the model server did not start: {error}"))

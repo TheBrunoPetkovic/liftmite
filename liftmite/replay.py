@@ -77,7 +77,7 @@ def main(argv: list[str]) -> int:
         print(f"{TEAL}{BOLD}{label}{RESET} ", end="", flush=True)
         started = time.monotonic()
         try:
-            result = chat_stream(config.server_url, config.model, messages,
+            result = chat_stream(config.url, config.model_name, messages,
                                  on_token=lambda piece: print(piece, end="", flush=True))
         except LLMError as error:
             print(f"\n✗ {error}")

@@ -26,7 +26,8 @@ from liftmite.cli import LiftmiteApp  # noqa: E402
 from liftmite.config import TRACES_DIR, load_config  # noqa: E402
 
 import fixtures  # noqa: E402
-from scenarios import SCENARIOS, Run, Scenario  # noqa: E402
+import scenarios as scenario_module  # noqa: E402
+from scenarios import MCP_SCENARIOS, SCENARIOS, Run, Scenario  # noqa: E402
 
 SANDBOX = HERE / "sandbox"
 TYPE_DELAY = 0.012      # seconds per typed character, so the typing is visible
@@ -77,6 +78,10 @@ class Autopilot(LiftmiteApp):
             progress.write_text("server offline: start start_llama.sh first\n")
             self.exit()
             return
+        for _ in range(200):  # MCP servers start in the background
+            if all(s.state != "starting" for s in self.mcp.status.values()):
+                break
+            await asyncio.sleep(0.3)
         await asyncio.sleep(1.5)  # let the banner be seen once
         total = len(self.scenarios)
         for index, scenario in enumerate(self.scenarios, 1):
@@ -94,6 +99,8 @@ class Autopilot(LiftmiteApp):
 
     async def run_scenario(self, scenario: Scenario) -> dict:
         fixtures.build(SANDBOX)
+        if scenario.notes is not None:
+            scenario_module.NOTES_FILE.write_text(json.dumps(scenario.notes), encoding="utf-8")
         self.run_command("clear")
         await asyncio.sleep(0.6)
         session = self.conversation.session_id
@@ -172,11 +179,21 @@ def main() -> None:
     only = None
     if "--only" in sys.argv:
         only = set(sys.argv[sys.argv.index("--only") + 1].split(","))
-    scenarios = [s for s in SCENARIOS if only is None or s.id in only]
+    use_mcp = "--mcp" in sys.argv
+    pool = MCP_SCENARIOS if use_mcp else SCENARIOS
+    scenarios = [s for s in pool if only is None or s.id in only]
     out = HERE / "out" / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     out.mkdir(parents=True, exist_ok=True)
     (HERE / "out" / "latest.txt").write_text(str(out) + "\n")
-    Autopilot(load_config(), scenarios, out).run(headless=os.environ.get("AUTOPILOT_HEADLESS") == "1")
+    config = load_config()
+    if use_mcp:
+        # Only the test notes server, so the run does not depend on what the user has set up.
+        scenario_module.NOTES_FILE = out / "notes.json"
+        config.mcp_servers = {"notes": {"command": sys.executable, "args": [str(HERE / "mcp_notes_server.py")],
+                                        "env": {"NOTES_FILE": str(scenario_module.NOTES_FILE)}}}
+    else:
+        config.mcp_servers = {}
+    Autopilot(config, scenarios, out).run(headless=os.environ.get("AUTOPILOT_HEADLESS") == "1")
 
 
 if __name__ == "__main__":

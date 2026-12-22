@@ -151,7 +151,8 @@ def parse(text: str) -> Optional[dict]:
 
 
 def compact(conversation: Conversation, server_url: str, model: str,
-            trace: Optional[TraceWriter] = None, keep_share: float = KEEP_SHARE) -> CompactionResult:
+            trace: Optional[TraceWriter] = None, keep_share: float = KEEP_SHARE,
+            attempts: int = 1) -> CompactionResult:
     """Fold the oldest block of turns into the summary. Safe to fail: on any problem the
     conversation is left exactly as it was."""
     block = pick_block(conversation, keep_share)
@@ -172,11 +173,14 @@ def compact(conversation: Conversation, server_url: str, model: str,
     started = time.monotonic()
     reply, reasoning, error = "", "", None
     usage = None
-    try:
-        result = chat_stream(server_url, model, messages, extra_body=extra)
-        reply, reasoning, usage = result.answer, result.reasoning, result.usage
-    except LLMError as exc:
-        error = str(exc)
+    for _ in range(attempts):  # more than one for servers that do not force the JSON format
+        try:
+            result = chat_stream(server_url, model, messages, extra_body=extra)
+            reply, reasoning, usage, error = result.answer, result.reasoning, result.usage, None
+            if parse(reply) is not None:
+                break
+        except LLMError as exc:
+            error = str(exc)
     if trace is not None:
         try:
             trace.write(caller="compaction", model=model, messages=messages, reply=reply, reasoning=reasoning,

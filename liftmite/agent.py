@@ -19,16 +19,19 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Protocol
 
+from .actions import FORMAT, MAX_OPTIONS, RETRIES, SKIPPED, clean_options, read_action
 from .conversation import Conversation
 from .llm import ChatResult, LLMError, Usage, chat_stream
 from .prompt import build_prompt
 from .tools import READ_ONLY, REGISTRY, Tool, ToolResult, Workspace
-from .tools.router import EmbeddingRouter, all_tools, route
+from .tools.base import RESULT_CHARS
+from .tools.router import EmbeddingRouter, all_tools, hidden_app_tools, route
 from .tracing import TraceWriter
 
 MAX_STEPS = 15
 THOUGHT_CHARS = 300
-STATE_RESULT_CHARS = 4000
+STATE_RESULT_CHARS = RESULT_CHARS
+ANSWER_RESULTS_CHARS = 6000  # up to the last four results, together, for the final answer
 
 ALWAYS_ASK, ASK_DANGEROUS, YOLO = "always", "dangerous", "yolo"
 PERMISSION_MODES = {
@@ -44,7 +47,7 @@ class AgentUI(Protocol):
     def tool_started(self, tool: str, arg: str) -> object: ...
     def tool_finished(self, handle: object, ok: bool, summary: str, output: str) -> None: ...
     def confirm(self, tool: Tool, args: dict, consequence: str) -> str: ...   # "allow" | "always" | "deny"
-    def ask_user(self, question: str) -> Optional[str]: ...
+    def ask_user(self, question: str, options: list[str] = ...) -> Optional[str]: ...
     def answer_token(self, piece: str) -> None: ...
 
 
@@ -81,7 +84,7 @@ class Outcome:
     usage: Optional[Usage] = None
 
 
-def action_schema(tools: list[Tool], more_tools: bool = False) -> dict:
+def action_schema(tools: list[Tool], more_tools: bool = False, pickable: Optional[list[str]] = None) -> dict:
     """One JSON object per step: a short thought, a tool name and its arguments."""
     def option(name: str, args: dict) -> dict:
         return {
@@ -95,19 +98,38 @@ def action_schema(tools: list[Tool], more_tools: bool = False) -> dict:
             "additionalProperties": False,
         }
     options = [option(t.name, t.args_schema()) for t in tools]
-    options.append(option("ask_user", {"type": "object", "properties": {"question": {"type": "string"}},
+    options.append(option("ask_user", {"type": "object", "properties": {
+                                           "question": {"type": "string"},
+                                           "options": {"type": "array", "maxItems": MAX_OPTIONS,
+                                                       "items": {"type": "string", "maxLength": 80}}},
                                        "required": ["question"], "additionalProperties": False}))
     options.append(option("answer", {"type": "object", "properties": {}, "additionalProperties": False}))
     if more_tools:
         options.append(option("more_tools", {"type": "object", "properties": {}, "additionalProperties": False}))
+    if pickable:
+        options.append(option("pick_tools", {
+            "type": "object",
+            "properties": {"names": {"type": "array", "items": {"enum": pickable}, "minItems": 1, "maxItems": 4}},
+            "required": ["names"], "additionalProperties": False}))
     return {"anyOf": options}
 
 
-def tool_list(tools: list[Tool], more_tools: bool) -> str:
+def tool_list(tools: list[Tool], more_tools: bool, hidden: Optional[dict[str, list[str]]] = None) -> str:
     lines = [f"- {t.signature()}: {t.description}" for t in tools]
     if more_tools:
         lines.append("- more_tools(): none of these fit; show all tools.")
-    return "Tools for this request:\n" + "\n".join(lines)
+    text = "Tools for this request:\n" + "\n".join(lines)
+    notes = {}
+    for tool in tools:  # what a connected app says about using its tools (MCP "instructions")
+        note = getattr(tool, "mcp_note", "")
+        if note:
+            notes[tool.mcp_server] = note
+    for server, note in notes.items():
+        text += f"\n\nAbout the {server} app: {note}"
+    for server, names in (hidden or {}).items():
+        text += (f"\n\nMore tools of the {server} app (only names; choose pick_tools with up to 4 names to "
+                 f"get them with their arguments): " + ", ".join(names))
+    return text
 
 
 def format_args(args: dict) -> str:
@@ -130,11 +152,13 @@ class Agent:
         self.permissions = permissions
         self.trace = trace
         self.thinking = False
+        self.strict_json = True   # False: the server does not enforce the action format (Strata)
         self._schemas: dict = {}
         self.embedder: Optional[EmbeddingRouter] = None  # set when /tool_embeddings is on
         # Places looked at in earlier tasks of this conversation. Tool results never enter the chat
         # history, so without this the model forgets where things were found (e.g. Desktop/FER).
         self.explored: list[str] = []
+        self.recent_apps: set[str] = set()  # MCP apps used in the last request, offered again for follow-ups
 
     # --- one model call, traced
 
@@ -209,10 +233,10 @@ class Agent:
             return ""
         return "Earlier in this conversation you already:\n" + "\n".join(f"- {n}" for n in earlier) + "\n\n"
 
-    def _schema(self, tools: list[Tool], more: bool) -> dict:
-        key = (tuple(t.name for t in tools), more)
+    def _schema(self, tools: list[Tool], more: bool, pickable: Optional[list[str]] = None) -> dict:
+        key = (tuple(t.name for t in tools), more, tuple(pickable or ()))
         if key not in self._schemas:
-            self._schemas[key] = action_schema(tools, more)
+            self._schemas[key] = action_schema(tools, more, pickable)
         return self._schemas[key]
 
     def _step_block(self, steps: list[Step], warning: str, tools_text: str = "") -> str:
@@ -234,8 +258,23 @@ class Agent:
     def _answer_block(self, steps: list[Step], stop_reason: str) -> str:
         parts = []
         if steps:
-            parts += ["Work done for this request:", self._log(steps), "",
-                      f"Latest result (step {len(steps)}):", steps[-1].output[:STATE_RESULT_CHARS], ""]
+            parts += ["Work done for this request:", self._log(steps), ""]
+            # The answer may need several results (MRR of three projects), not only the last one.
+            useful = [(i, s) for i, s in enumerate(steps, 1)
+                      if s.ok and s.tool not in ("more_tools", "pick_tools", "ask_user")]
+            seen_outputs, budget, shown = set(), ANSWER_RESULTS_CHARS, []
+            for i, step in reversed(useful[-4:]):
+                if step.output in seen_outputs:
+                    continue
+                seen_outputs.add(step.output)
+                piece = step.output[:min(budget, STATE_RESULT_CHARS)]
+                if not piece:
+                    break
+                shown.append(f"Result of step {i} ({step.tool}):\n{piece}")
+                budget -= len(piece)
+            if not shown:
+                shown = [f"Latest result (step {len(steps)}):\n{steps[-1].output[:STATE_RESULT_CHARS]}"]
+            parts += list(reversed(shown)) + [""]
         failed = [f"{s.tool}({format_args(s.args)})" for s in steps if not s.ok]
         if failed:
             parts += ["These actions failed, so you do not know their results; do not describe them as if "
@@ -257,38 +296,56 @@ class Agent:
         warning = ""
         stop_reason = ""
         request = conversation.turns[-1].content if conversation.turns else ""
-        chosen = route(request, self.embedder)
+        chosen = route(request, self.embedder, tuple(self.recent_apps))
         conversation.add("route", json.dumps(chosen.as_log(), ensure_ascii=False))  # for measuring the router
         tools = chosen.tools
         more = len(tools) < len(REGISTRY)
+        hidden = hidden_app_tools(tools)
+        used_apps: set[str] = set()
+
+        self.workspace.whole = {}  # files read in an earlier task are no longer in front of the model
+        shown_steps = 0
 
         while True:
             if should_stop():
                 outcome.stopped = True
                 return outcome
+            if len(steps) != shown_steps:
+                self.workspace.next_result()
+                shown_steps = len(steps)
             if len(steps) >= MAX_STEPS:
                 stop_reason = f"the step limit of {MAX_STEPS} actions was reached"
                 break
 
             ui.thinking()
             base = build_prompt(conversation, self.budget)
-            messages = self._with_state(base, self._step_block(steps, warning, tool_list(tools, more)))
-            extra = {"response_format": {"type": "json_schema",
-                                         "json_schema": {"name": "action", "schema": self._schema(tools, more)}}}
-            extra.update(self._thinking_body())
-            try:
-                result = self._call("step", messages, extra, should_stop=should_stop)
-            except LLMError as exc:
-                outcome.failed, outcome.error = True, str(exc)
-                return outcome
-            outcome.usage = result.usage
-            if result.stopped:
-                outcome.stopped = True
-                return outcome
-            try:
-                action = json.loads(result.answer)
-            except json.JSONDecodeError:
-                action = {"tool": "answer", "args": {}, "thought": ""}
+            messages = self._with_state(base, self._step_block(steps, warning, tool_list(tools, more, hidden)))
+            pickable = [n for names in hidden.values() for n in names]
+            if not self.strict_json:
+                action, problem = self._loose_step(messages, tools, more, pickable, outcome, should_stop)
+                if outcome.stopped or outcome.failed:
+                    return outcome
+                if action is None:
+                    stop_reason = f"the model did not give a usable next action ({problem})"
+                    break
+            else:
+                extra = {"response_format": {"type": "json_schema",
+                                             "json_schema": {"name": "action",
+                                                             "schema": self._schema(tools, more, pickable)}}}
+                extra.update(self._thinking_body())
+                try:
+                    result = self._call("step", messages, extra, should_stop=should_stop)
+                except LLMError as exc:
+                    outcome.failed, outcome.error = True, str(exc)
+                    return outcome
+                outcome.usage = result.usage
+                if result.stopped:
+                    outcome.stopped = True
+                    return outcome
+                try:
+                    action = json.loads(result.answer)
+                except json.JSONDecodeError:
+                    action = {"tool": "answer", "args": {}, "thought": ""}
             name = action.get("tool", "answer")
             args = action.get("args") or {}
             thought = str(action.get("thought", ""))[:THOUGHT_CHARS]
@@ -296,8 +353,16 @@ class Agent:
 
             if name == "answer":
                 break
+            if name == "pick_tools":
+                wanted = [n for n in args.get("names", []) if n in REGISTRY and n not in {t.name for t in tools}]
+                tools = tools + [REGISTRY[n] for n in wanted]
+                hidden = hidden_app_tools(tools)
+                listed = ", ".join(wanted) or "nothing new"
+                steps.append(Step(name, {"names": wanted}, thought, True, f"added {listed}",
+                                  f"Added {listed}. They are now listed above with their arguments. Use one of them."))
+                continue
             if name == "more_tools":
-                tools, more = all_tools(), False
+                tools, more, hidden = all_tools(), False, {}
                 steps.append(Step(name, {}, thought, True, "all tools are now available",
                                   "All tools are now listed above. Choose the one you need."))
                 continue
@@ -314,13 +379,20 @@ class Agent:
             if name == "ask_user":
                 question = str(args.get("question", "")).strip() or "Could you tell me more?"
                 handle = ui.tool_started("ask_user", question)
-                reply = ui.ask_user(question)
+                reply = ui.ask_user(question, clean_options(args.get("options")))
                 if reply is None:
                     outcome.stopped = True
                     ui.tool_finished(handle, False, "no answer", "")
                     return outcome
-                step = Step(name, args, thought, True, f'user answered: "{reply[:60]}"', f"The user answered: {reply}")
-                ui.tool_finished(handle, True, f'"{reply[:60]}"', reply)
+                if reply == SKIPPED:
+                    step = Step(name, args, thought, True, "the user skipped the question",
+                                "The user skipped this question. Do not ask it again. Continue without that "
+                                "information if you can; if you cannot, choose \"answer\" and say what is missing.")
+                    ui.tool_finished(handle, True, "skipped", "")
+                else:
+                    step = Step(name, args, thought, True, f'user answered: "{reply[:60]}"',
+                                f"The user answered: {reply}")
+                    ui.tool_finished(handle, True, f'"{reply[:60]}"', reply)
             else:
                 tool = REGISTRY.get(name)
                 if tool is None:  # cannot happen with the schema, but never trust a model
@@ -330,12 +402,17 @@ class Agent:
                     if step is None:
                         outcome.stopped = True
                         return outcome
+                    if getattr(tool, "mcp_server", None):
+                        used_apps.add(tool.mcp_server)
             steps.append(step)
             self._remember(step)
             conversation.add("tool_result", step.output, tool=name, ok=step.ok, stub=step.summary)
             if seen[key] == 2:
                 warning = (f"Warning: you already did exactly this action ({name} with the same arguments). "
                            "Its result will not change. Do something different, or choose \"answer\".")
+
+        # A follow-up ("and for Tandem?") rarely names the app again, so the next request offers it too.
+        self.recent_apps = used_apps or self.recent_apps
 
         # Final answer, streamed.
         ui.thinking()
@@ -348,6 +425,34 @@ class Agent:
             return outcome
         outcome.answer, outcome.stopped, outcome.usage = result.answer, result.stopped, result.usage
         return outcome
+
+    def _loose_step(self, messages: list[dict], tools: list[Tool], more: bool, pickable: list[str],
+                    outcome: Outcome, should_stop: Callable[[], bool]) -> tuple[Optional[dict], str]:
+        """One step on a server that does not enforce the action format: show the format, check the
+        reply, and let the model correct itself. Returns (action, "") or (None, what stayed wrong)."""
+        last = messages[-1]
+        messages = messages[:-1] + [{**last, "content": last["content"] + "\n\n" + FORMAT}]
+        problem, wrote_json = "", False
+        for _ in range(1 + RETRIES):
+            try:
+                result = self._call("step", messages, self._thinking_body(), should_stop=should_stop)
+            except LLMError as exc:
+                outcome.failed, outcome.error = True, str(exc)
+                return None, ""
+            outcome.usage = result.usage
+            if result.stopped:
+                outcome.stopped = True
+                return None, ""
+            action, problem = read_action(result.answer, tools, more, pickable)
+            if action is not None:
+                return action, ""
+            wrote_json = wrote_json or "{" in result.answer
+            messages = messages + [
+                {"role": "assistant", "content": result.answer[:1500] or "(empty reply)"},
+                {"role": "user", "content": f"That reply cannot be used: {problem}.\n{FORMAT}"}]
+        if not wrote_json:  # it only wants to talk: let it write its answer
+            return {"thought": "", "tool": "answer", "args": {}}, ""
+        return None, problem
 
     def _run_tool(self, tool: Tool, args: dict, thought: str, ui: AgentUI) -> Optional[Step]:
         arg_text = tool.shown(args)

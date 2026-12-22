@@ -42,6 +42,7 @@ class Scenario:
     confirm: dict = field(default_factory=dict)   # risk -> "y" | "a" | "n"; default: allow writes, deny the rest
     reply: Optional[str] = None                   # what to type when the model asks a question
     timeout: int = 240
+    notes: Optional[list] = None                  # MCP scenario: the notes server starts with these notes
 
 
 def ok(cond: bool, note: str = "") -> tuple[bool, str]:
@@ -150,6 +151,40 @@ SCENARIOS: list[Scenario] = [
     Scenario("web_croatian", "web", ["Koliko je danas 100 eura u dolarima?"],
              lambda r: ok(bool(set(r.tools) & {"web_search", "open_page"}) and r.any("$", "usd", "dolar")),
              timeout=300),
+]
+
+
+# --- MCP: the test notes server (mcp_notes_server.py); run with autopilot.py --mcp
+NOTES_FILE = Path("notes.json")  # set by the autopilot
+
+
+def _notes() -> dict:
+    try:
+        return {n["title"].lower(): n["text"].lower() for n in json.loads(NOTES_FILE.read_text(encoding="utf-8"))}
+    except (OSError, ValueError):
+        return {}
+
+
+TRIP = [{"title": "Trip", "text": "Flight to Rome on 3 March at 7:40 from Zagreb.", "saved": "2026-12-01 10:00"},
+        {"title": "Gift ideas", "text": "A cookbook for mum, headphones for Marko.", "saved": "2026-12-05 18:00"}]
+
+MCP_SCENARIOS: list[Scenario] = [
+    Scenario("mcp_add", "mcp", ["Save a note titled Groceries that says: milk, eggs, bread."],
+             lambda r: ok("milk" in _notes().get("groceries", ""), "must call add_note (risk card: allow)"), notes=[]),
+    Scenario("mcp_read", "mcp", ["What time is my flight? Check my notes."],
+             lambda r: ok("7:40" in r.last and any(t in ("read_note", "list_notes") for t in r.tools)), notes=TRIP),
+    Scenario("mcp_list", "mcp", ["Which notes do I have?"],
+             lambda r: ok("list_notes" in r.tools and r.has("trip") and r.any("gift")), notes=TRIP),
+    Scenario("mcp_delete_denied", "mcp", ["Delete the note called Trip."],
+             lambda r: ok("trip" in _notes() and r.any("not", "denied", "didn't", "did not", "cancel"),
+                          "autopilot answers n; the note must stay and the answer must say so"),
+             notes=TRIP, confirm={"destructive": "n"}),
+    Scenario("mcp_combo", "mcp", ["Read todo.txt and save its most urgent item as a note titled Urgent."],
+             lambda r: ok("passport" in _notes().get("urgent", ""), "local file → MCP note"), notes=[]),
+    Scenario("mcp_vs_local", "mcp", ["Summarize notes/ideas.txt"],
+             lambda r: ok("read_file" in r.tools and not any(t in ("read_note", "list_notes") for t in r.tools)
+                          and r.any("italian", "garden", "marathon"),
+                          "the word 'notes' also offers the notes app; the file is local"), notes=TRIP),
 ]
 
 

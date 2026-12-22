@@ -1,8 +1,9 @@
-"""Talking to the local model server (llama-server, OpenAI-compatible API)."""
+"""Talking to the local model server (llama-server or Strata, OpenAI-compatible API)."""
 
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -10,8 +11,31 @@ from pathlib import PurePath
 from typing import Callable, Optional
 
 
+API_KEYS: dict[str, str] = {}  # server address → key, for servers that ask for one
+
+
 class LLMError(Exception):
     """The model server could not be reached or returned something unusable."""
+
+
+def _headers(server_url: str) -> dict[str, str]:
+    headers = {"Content-Type": "application/json"}
+    if API_KEYS.get(server_url):
+        headers["Authorization"] = f"Bearer {API_KEYS[server_url]}"
+    return headers
+
+
+def _refusal(error: urllib.error.HTTPError) -> str:
+    """What the server said when it refused a request."""
+    if error.code == 401:
+        return "the model server asks for a key; set strata_api_key in ~/.liftmite/config.toml"
+    try:
+        body = json.loads(error.read())
+        detail = body.get("error", body)
+        detail = detail.get("message") if isinstance(detail, dict) else detail
+    except (OSError, ValueError, AttributeError):
+        detail = None
+    return f"the model server refused the request ({error.code}): {str(detail or error.reason)[:300]}"
 
 
 @dataclass
@@ -61,7 +85,7 @@ def chat_stream(
     request = urllib.request.Request(
         f"{server_url}/v1/chat/completions",
         data=json.dumps(body).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers=_headers(server_url),
     )
     parts: list[str] = []
     reasoning_parts: list[str] = []
@@ -81,6 +105,10 @@ def chat_stream(
                 if payload == "[DONE]":
                     break
                 chunk = json.loads(payload)
+                if chunk.get("error"):  # the server gave up in the middle of a reply
+                    problem = chunk["error"]
+                    message = problem.get("message") if isinstance(problem, dict) else problem
+                    raise LLMError(f"the model server stopped with an error: {str(message)[:300]}")
                 if chunk.get("usage"):
                     usage.prompt_tokens = chunk["usage"].get("prompt_tokens", 0) or 0
                     usage.completion_tokens = chunk["usage"].get("completion_tokens", 0) or 0
@@ -100,6 +128,10 @@ def chat_stream(
                     parts.append(text)
                     if on_token:
                         on_token(text)
+    except urllib.error.HTTPError as error:
+        raise LLMError(_refusal(error)) from error
+    except TimeoutError as error:
+        raise LLMError(f"the model server did not answer within {timeout:.0f} s") from error
     except urllib.error.URLError as error:
         raise LLMError(f"cannot reach the model at {server_url}: {error.reason}") from error
     except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -111,17 +143,25 @@ def chat_stream(
 class ServerInfo:
     online: bool
     model_name: Optional[str] = None
+    model_path: Optional[str] = None
+    service: str = ""        # "strata" when it is Strata
 
 
 def server_info(server_url: str, timeout: float = 2) -> ServerInfo:
-    """Check whether llama-server is up and which model file it has loaded."""
+    """Check whether the model server is up and which model it has loaded."""
     try:
         with urllib.request.urlopen(f"{server_url}/health", timeout=timeout) as response:
             if response.status != 200:
                 return ServerInfo(online=False)
+            try:
+                health = json.loads(response.read())
+            except ValueError:
+                health = {}
+        if isinstance(health, dict) and health.get("service") == "strata":
+            return ServerInfo(online=True, model_name=health.get("model"), service="strata")
     except (urllib.error.URLError, OSError):
         return ServerInfo(online=False)
-    name = None
+    name = path = None
     try:
         with urllib.request.urlopen(f"{server_url}/props", timeout=timeout) as response:
             props = json.loads(response.read())
@@ -129,17 +169,17 @@ def server_info(server_url: str, timeout: float = 2) -> ServerInfo:
         if path:
             name = PurePath(path).name
             if name.lower().endswith(".gguf"):
-                name = name[: -len(".gguf")]
+                name = re.sub(r"-00001-of-\d+$", "", name[: -len(".gguf")])
     except (urllib.error.URLError, OSError, json.JSONDecodeError):
         pass
-    return ServerInfo(online=True, model_name=name)
+    return ServerInfo(online=True, model_name=name, model_path=path or None)
 
 
 def count_tokens(server_url: str, text: str, timeout: float = 5) -> int:
     """Exact token count from llama-server's /tokenize; falls back to an estimate if it fails."""
     body = json.dumps({"content": text}).encode("utf-8")
     request = urllib.request.Request(f"{server_url}/tokenize", data=body,
-                                     headers={"Content-Type": "application/json"})
+                                     headers=_headers(server_url))
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return len(json.loads(response.read()).get("tokens", [])) or max(1, len(text) // 4)

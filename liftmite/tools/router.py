@@ -25,7 +25,7 @@ CORE = ["list_files", "read_file", "find_files"]
 
 GROUPS: dict[str, list[str]] = {
     "search": ["search_text", "file_info", "folder_size", "folder_tree"],
-    "write": ["write_file", "make_folder"],
+    "write": ["edit_file", "write_file", "make_folder"],
     "manage": ["move_file", "copy_file", "delete_file", "make_folder"],
     "web": ["web_search", "open_page", "read_page", "click", "type_text", "go_back", "login"],
 }
@@ -40,9 +40,9 @@ KEYWORDS: dict[str, list[str]] = {
         "rijec", "promijenjen", "izmijenjen",
     ],
     "write": [
-        "write", "create", "make", "save", "new file", "add to", "append", "note down", "edit", "change the",
+        "write", "create", "make", "save", "new file", "add to", "append", "note down", "edit", "change ", "replace", "update", "correct ", "fix", "insert", "rewrite",
         "napravi", "napiš", "napis", "kreir", "stvori", "spremi", "zapiš", "zapis", "dodaj", "uredi",
-        "promijeni", "izmijeni", "novi file", "nova datoteka", "novu datoteku",
+        "promijeni", "izmijeni", "zamijeni", "ažurir", "azurir", "ispravi", "popravi", "ubaci", "dopiš", "dopis", "prepravi", "novi file", "nova datoteka", "novu datoteku",
     ],
     "manage": [
         "delete", "remove", "trash", "move", "rename", "copy", "duplicate", "organize", "organise", "clean",
@@ -61,6 +61,8 @@ KEYWORDS: dict[str, list[str]] = {
 
 # Example requests per tool, for the embedding router (English and Croatian).
 EXAMPLES: dict[str, list[str]] = {
+    "edit_file": ["change the title in my notes", "add milk to the shopping list", "fix the typo in this file",
+                  "promijeni datum u bilješkama", "dodaj kruh na popis", "ispravi grešku u datoteci"],
     "write_file": ["write a file with this text", "create a new note", "save this to a file",
                    "napiši ovo u datoteku", "napravi novi dokument s popisom", "spremi bilješku"],
     "make_folder": ["create a new folder", "make a directory for the project", "napravi novu mapu",
@@ -106,7 +108,7 @@ class EmbeddingRouter:
     def ensure_index(self) -> None:
         from ..llm import embed
 
-        missing = [t for n, t in REGISTRY.items() if n not in CORE and n not in self._index]
+        missing = [t for n, t in list(REGISTRY.items()) if n not in CORE and n not in self._index]
         if not missing:
             return
         texts, owners = [], []
@@ -145,9 +147,9 @@ class Route:
                 "error": self.error}
 
 
-def route(request: str, embedder: Optional[EmbeddingRouter] = None) -> Route:
+def route(request: str, embedder: Optional[EmbeddingRouter] = None, also_apps: tuple[str, ...] = ()) -> Route:
     """Keywords first; with an embedder, tools that are close in meaning are added on top."""
-    keyword = select_tools(request)
+    keyword = select_tools(request, also_apps)
     names = {t.name for t in keyword}
     result = Route(keyword, [t.name for t in keyword if t.name not in CORE])
     if embedder is None:
@@ -159,7 +161,7 @@ def route(request: str, embedder: Optional[EmbeddingRouter] = None) -> Route:
         return result
     result.embedding_tools = [n for n in embedder.pick(result.scores) if n not in names]
     names.update(result.embedding_tools)
-    result.tools = [tool for name, tool in REGISTRY.items() if name in names]
+    result.tools = [tool for name, tool in list(REGISTRY.items()) if name in names]
     return result
 
 
@@ -170,15 +172,86 @@ def _matches(stem: str, text: str) -> bool:
     return stem in text
 
 
-def select_tools(request: str) -> list[Tool]:
-    """The tools to offer for this request, in registry order."""
+# An app (MCP server) can bring dozens of tools. A small model chooses badly from a long list, and
+# every tool costs prompt tokens on every step, so a big app offers only the tools that fit the request.
+MAX_APP_TOOLS = 6
+STOPWORDS = {"the", "and", "for", "with", "what", "how", "many", "much", "show", "tell", "give", "look", "find",
+             "get", "list", "all", "my", "me", "is", "are", "was", "this", "that", "from", "into", "about", "can",
+             "you", "please", "current", "now", "today", "in", "of", "to", "a", "an", "do", "i", "it", "at", "on"}
+
+
+def _stems(text: str) -> set[str]:
+    words = re.findall(r"[a-z0-9čćžšđ]+", text.lower())
+    return {w[:5] for w in words if len(w) >= 3 and w not in STOPWORDS}
+
+
+def narrow_app_tools(request: str, group: str) -> list[str]:
+    """The few tools of a big app that fit the request, plus the list tools that supply the ids
+    they need (a tool taking project_id gets the tool that lists projects)."""
+    names = GROUPS.get(group, [])
+    tools = [REGISTRY[n] for n in names if n in REGISTRY]
+    if len(tools) <= MAX_APP_TOOLS:
+        return [t.name for t in tools]
+    server = group.split(":", 1)[1]
+    server_word = re.sub(r"[^a-z0-9]+", "", server.lower())
+    # The app's own name says which app, not which tool ("revenuecat" must not count as "revenue").
+    request_words = [w for w in re.findall(r"[a-z0-9čćžšđ]+", request.lower()) if not w.startswith(server_word)]
+    wanted = _stems(" ".join(request_words))
+    scored = []
+    for index, tool in enumerate(tools):
+        short = tool.name.removeprefix(re.sub(r"[^a-z0-9_]+", "_", server.lower()) + "_")
+        name_stems = _stems(short.replace("_", " "))
+        description = re.sub(r"^\[[^\]]*\]\s*", "", tool.description)[:300]
+        description = re.sub(re.escape(server), " ", description, flags=re.IGNORECASE)
+        score = 3 * len(wanted & name_stems) + len(wanted & _stems(description))
+        scored.append((score, index, tool))
+    picked = [t for score, _, t in sorted(scored, key=lambda x: (-x[0], x[1])) if score > 0][:MAX_APP_TOOLS]
+
+    def lister(param: str):
+        thing = param[:-3] if param.endswith("_id") else param
+        for tool in tools:
+            short = tool.name.split("_", 1)[-1] if "_" in tool.name else tool.name
+            if re.fullmatch(rf"(.*_)?list_{re.escape(thing)}s?", tool.name) or short in (f"list_{thing}s", f"list_{thing}"):
+                return tool
+        return None
+
+    if not picked:  # nothing matched: offer the tools that list things, a good place to start
+        picked = [t for t in tools if "list" in t.name and not t.required][:MAX_APP_TOOLS]
+    for tool in list(picked):
+        for param in tool.required:
+            if param.endswith("_id"):
+                helper = lister(param)
+                if helper and helper not in picked:
+                    picked.append(helper)
+    return [t.name for t in picked]
+
+
+def select_tools(request: str, also_apps: tuple[str, ...] = ()) -> list[Tool]:
+    """The tools to offer for this request, in registry order. also_apps: MCP servers to offer
+    even if the request does not name them (the app used in the previous request)."""
     text = f" {request.lower()} "
     names = set(CORE)
-    for group, stems in KEYWORDS.items():
-        if any(_matches(stem, text) for stem in stems):
-            names.update(GROUPS[group])
-    return [tool for name, tool in REGISTRY.items() if name in names]
+    for group, stems in list(KEYWORDS.items()):  # a copy: MCP servers add groups while liftmite runs
+        if any(_matches(stem, text) for stem in stems) or group in {f"mcp:{a}" for a in also_apps}:
+            if group.startswith("mcp:"):
+                names.update(narrow_app_tools(request, group))
+            else:
+                names.update(GROUPS.get(group, []))
+    return [tool for name, tool in list(REGISTRY.items()) if name in names]
+
+
+def hidden_app_tools(offered: list[Tool]) -> dict[str, list[str]]:
+    """For each big app with some tools offered: its other tools, by name. The model sees these
+    names and can ask for any of them with pick_tools, so narrowing never hides a tool for good."""
+    shown = {t.name for t in offered}
+    apps = {getattr(t, "mcp_server", None) for t in offered} - {None}
+    hidden = {}
+    for app in apps:
+        rest = [n for n in GROUPS.get(f"mcp:{app}", []) if n not in shown and n in REGISTRY]
+        if rest:
+            hidden[app] = rest
+    return hidden
 
 
 def all_tools() -> list[Tool]:
-    return list(REGISTRY.values())
+    return list(list(REGISTRY.values()))

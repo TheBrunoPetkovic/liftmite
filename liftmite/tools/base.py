@@ -72,12 +72,25 @@ class Tool:
         return f"{self.name}({', '.join(parts)})"
 
 
+RESULT_CHARS = 4000  # how much of the latest result the model sees
+
+
 @dataclass
 class Workspace:
     """The folder the agent may work in: where liftmite was started. Also carries a way for a tool
     to ask the user something (the login tool uses it)."""
     root: Path
-    ask: Optional[Callable[[str], Optional[str]]] = None
+    ask: Optional[Callable[..., Optional[str]]] = None  # (question, options) → reply
+    changes: list = field(default_factory=list)   # (file, backup, hash after): what /undo can take back
+    whole: dict = field(default_factory=dict)     # file → hash: files the model sees in full right now
+    _showing: dict = field(default_factory=dict)  # the same for the action that is running
+
+    def showed_whole(self, file: Path, content_hash: str) -> None:
+        self._showing[file] = content_hash
+
+    def next_result(self) -> None:
+        """Called after each action: the model only sees the latest result in full."""
+        self.whole, self._showing = self._showing, {}
 
     def resolve(self, path: str) -> Path:
         """Turn a relative path into an absolute one inside the workspace, or raise ValueError."""
